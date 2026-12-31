@@ -70,7 +70,8 @@ def main():
         if draft:                                                    # guesses 3 tokens, the big model checks them in one pass
             args += ['-md', str(draft), '-ngld', '99', '--spec-type', 'draft-dspark', '--spec-draft-n-max', '3']
     else:
-        for k, v in (('LLAMA_MOE_KEEP_DECODE', '1'), ('OMNI_O5_WINDOW_MODE', 'capacity'), ('OMNI_O5_AUDIO_GRACE_MS', '120')):
+        for k, v in (('LLAMA_MOE_KEEP_DECODE', '1'), ('OMNI_O5_WINDOW_MODE', 'capacity'), ('OMNI_O5_AUDIO_GRACE_MS', '120'),
+                     ('OMNI_SLICE_CAP', '9')):                       # a client may ask for detailed frames (max_slice_nums); without that a frame is one tile as before
             env.setdefault(k, v)
         args = [str(exe('llama-omni-server')), *args, '-c', str(a.context), '-b', '2048', '-ub', '512', '-t', '4']
     print(f'{a.mode} server on {a.host}:{a.port}, {env["LLAMA_EXPERTS_IN_RAM"]} experts in RAM', flush=True)
