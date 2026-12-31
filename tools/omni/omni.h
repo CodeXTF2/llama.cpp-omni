@@ -696,8 +696,8 @@ struct omni_context {
     std::atomic<bool> force_listen_next{false};
     // This unit's non-spoken slot may not be declined: 1 = think or call a tool, 2 = call a tool.
     std::atomic<int> require_action_next{0};
-    // This unit may hold one tool call only, so the model sees its result before the next one.
-    std::atomic<bool> single_call_next{false};
+    // This unit may hold at most this many tool calls (0: no limit). With 1 the model sees every result before the next call.
+    std::atomic<int> max_calls_next{0};
 
 
 

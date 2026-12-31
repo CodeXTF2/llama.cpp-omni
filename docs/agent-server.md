@@ -30,8 +30,8 @@ Both get 131,072 tokens of context, or `--context N`. Only one of the two fits o
 
 ## What is different from the original
 - **`llama-agent-server`** (`tools/server/server-agent.cpp`): the chat API of llama.cpp's server library as a program of its own.
-- **Live session:** `hints.require_action` in `input.append` (1: the beat must think or act, 2: it must act) and `hints.single_call` (the beat
-  ends after one call). API keys for `llama-omni-server`, and its `/health` tells the context size (`n_ctx`).
+- **Live session:** `hints.require_action` in `input.append` (1: the beat must think or act, 2: it must act) and `hints.max_calls`
+  (the beat ends after so many calls at the latest; `hints.single_call` is the same as 1). API keys for `llama-omni-server`, and its `/health` tells the context size (`n_ctx`).
 - **Rarely used experts in RAM** (`src/llama-experts.*`, Vulkan): the model does not fit on the card with everything else, and Windows then keeps
   moving memory. The least used experts stay in RAM and the card reads them itself over PCIe; no layer goes to the processor.
   `LLAMA_EXPERTS_IN_RAM=N` of the 10,240 (600 are 1 GB), `LLAMA_EXPERT_USE=FILE` how often each is used, `LLAMA_EXPERT_COUNT=FILE` counts that

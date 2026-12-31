@@ -2401,7 +2401,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             const std::string debug_dir = session_output_dir;
             const auto t_generate_start = std::chrono::steady_clock::now();
             octx->require_action_next.store(parsed_input.require_action);
-            octx->single_call_next.store(parsed_input.single_call);
+            octx->max_calls_next.store(parsed_input.max_calls);
             const bool unit_ok = stream_decode(octx, debug_dir, -1) &&
                                  omni_fc_protocol_error(octx).empty() &&
                                  stream_decode_non_spoken(octx, debug_dir, -1);

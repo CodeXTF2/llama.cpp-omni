@@ -7488,7 +7488,7 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     ctx_omni->session_stop_event.store(false);
     ctx_omni->force_listen_next.store(false);
     ctx_omni->require_action_next.store(0);
-    ctx_omni->single_call_next.store(false);
+    ctx_omni->max_calls_next.store(0);
     ctx_omni->o5_window_overrides = O5WindowOverrides{};
     ctx_omni->strategy_hd = false;
     ctx_omni->strategy_hd_max_slice_nums = 4;
@@ -13722,7 +13722,8 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
     int used = 0;
     std::string close_reason;
     int require_action = ctx_omni->require_action_next.exchange(0);
-    const bool single_call = ctx_omni->single_call_next.exchange(false);
+    const int max_calls = ctx_omni->max_calls_next.exchange(0);   // 0: no limit
+    int calls = 0;
 
     while (true) {
         if (ctx_omni->break_event.load() || ctx_omni->session_stop_event.load()) {
@@ -13772,7 +13773,8 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         }
         fc_handle_non_spoken_symbol(ctx_omni, symbol, id);
         if (symbol == omni::fc::Sym::ToolCallStart || symbol == omni::fc::Sym::ToolCallEnd) {
-            require_action = single_call && symbol == omni::fc::Sym::ToolCallEnd ? -1 : 0;   // satisfied
+            calls += symbol == omni::fc::Sym::ToolCallEnd;
+            require_action = max_calls > 0 && calls >= max_calls ? -1 : 0;   // satisfied
         }
 
         if (symbol == omni::fc::Sym::NoAction) {
