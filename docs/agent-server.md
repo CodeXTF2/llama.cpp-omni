@@ -24,14 +24,14 @@ One folder, by default `models`:
     python tools/server/agent-serve.py turn --models DIR      http://127.0.0.1:8080/v1/chat/completions
     python tools/server/agent-serve.py live --models DIR      ws://127.0.0.1:8080/backend
 
-Only one of the two fits on a 24 GB card. Other options go to the server as they are. With `LLAMA_API_KEY` set, both servers ask for
+Both get 131,072 tokens of context, or `--context N`. Only one of the two fits on a 24 GB card. Other options go to the server as they are. With `LLAMA_API_KEY` set, both servers ask for
 `Authorization: Bearer KEY`, except on `/health`. The script and `llama-agent-server` listen on other addresses than 127.0.0.1 only with a key.
 `llama-omni-server` started directly keeps the behaviour of the original: it listens on all addresses, without a key unless you set one.
 
 ## What is different from the original
 - **`llama-agent-server`** (`tools/server/server-agent.cpp`): the chat API of llama.cpp's server library as a program of its own.
 - **Live session:** `hints.require_action` in `input.append` (1: the beat must think or act, 2: it must act) and `hints.single_call` (the beat
-  ends after one call). API keys for `llama-omni-server`.
+  ends after one call). API keys for `llama-omni-server`, and its `/health` tells the context size (`n_ctx`).
 - **Rarely used experts in RAM** (`src/llama-experts.*`, Vulkan): the model does not fit on the card with everything else, and Windows then keeps
   moving memory. The least used experts stay in RAM and the card reads them itself over PCIe; no layer goes to the processor.
   `LLAMA_EXPERTS_IN_RAM=N` of the 10,240 (600 are 1 GB), `LLAMA_EXPERT_USE=FILE` how often each is used, `LLAMA_EXPERT_COUNT=FILE` counts that

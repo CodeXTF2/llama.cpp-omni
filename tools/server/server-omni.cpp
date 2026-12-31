@@ -216,13 +216,13 @@ int main(int argc, char ** argv) {
 
     // GET /health
     svr.Get("/health", [&](const httplib::Request &, httplib::Response & res) {
-        json health = {{"status", "ok"}, {"engine", "comni"}};
+        json health = {{"status", "ok"}, {"engine", "comni"}, {"n_ctx", params.n_ctx}};
         res.set_header("X-Engine", "comni");
         res_ok(res, health);
     });
 
     svr.Get("/v1/health", [&](const httplib::Request &, httplib::Response & res) {
-        json health = {{"status", "ok"}, {"engine", "comni"}};
+        json health = {{"status", "ok"}, {"engine", "comni"}, {"n_ctx", params.n_ctx}};
         res.set_header("X-Engine", "comni");
         res_ok(res, health);
     });
