@@ -77,6 +77,19 @@ MTMD_API int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
                                                bool logits_last,
                                                llama_pos * new_n_past);
 
+// same, and calls on_decoded after each image/audio batch that lctx has decoded (a draft model can take what it needs from lctx there)
+typedef bool (*mtmd_helper_on_decoded)(const llama_batch * batch, void * user_data);
+MTMD_API int32_t mtmd_helper_eval_chunk_single_cb(mtmd_context * ctx,
+                                                  struct llama_context * lctx,
+                                                  const mtmd_input_chunk * chunk,
+                                                  llama_pos n_past,
+                                                  llama_seq_id seq_id,
+                                                  int32_t n_batch,
+                                                  bool logits_last,
+                                                  llama_pos * new_n_past,
+                                                  mtmd_helper_on_decoded on_decoded,
+                                                  void * user_data);
+
 // helper function to decode an image whose embeddings have already been calculated
 // this helper will handle batching and pre/post decoding setup (for ex. gemma 3 requires non-causal attention)
 // ret 0 on success, -1 on chunk not being a valid image chunk, 1 on decode failure

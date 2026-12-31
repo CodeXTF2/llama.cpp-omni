@@ -3244,7 +3244,9 @@ private:
                             slot.init_sampler();
                         }
                         size_t n_tokens_out = 0;
-                        int32_t res = input_tokens.process_chunk(ctx_tgt, mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out, chunk_logits_last);
+                        const bool draft_takes_media = common_speculative_takes_media(spec.get());
+                        int32_t res = input_tokens.process_chunk(ctx_tgt, mctx, slot.prompt.n_tokens(), slot.prompt.tokens.pos_next(), slot.id, n_tokens_out, chunk_logits_last,
+                                [&](const llama_batch & b) { return !draft_takes_media || common_speculative_process(spec.get(), b); });
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process image, res = %d\n", res);
                             if (alora_scale > 0.0f) {
@@ -3255,7 +3257,7 @@ private:
                             break;
                         }
 
-                        if (ctx_dft) {
+                        if (ctx_dft && !draft_takes_media) {
                             // TODO: in the future, figure out how to infuse target embeddings to the images
                             //       for now, we skip this for simplicity
                             //       maybe we simply need to call `common_speculative_process()` on the mtmd batches in the `process_chunk` above?

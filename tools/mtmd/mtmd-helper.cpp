@@ -242,7 +242,9 @@ static int32_t decode_image_chunk(
         llama_seq_id seq_id,
         int32_t n_batch,
         bool logits_last,
-        llama_pos * new_n_past) {
+        llama_pos * new_n_past,
+        mtmd_helper_on_decoded on_decoded = nullptr,
+        void * user_data = nullptr) {
     GGML_ASSERT(n_batch > 0);
     auto chunk_type = mtmd_input_chunk_get_type(chunk);
     const char * name = chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE ? "image" : "audio";
@@ -305,6 +307,12 @@ static int32_t decode_image_chunk(
 
         LOG_INF("%s decoded (batch %d/%d) in %" PRId64 " ms\n", name, i_batch+1, n_img_batches, ggml_time_ms() - t1);
 
+        if (on_decoded && !on_decoded(&batch_embd_view, user_data)) {
+            LOG_ERR("failed to hand %s to the draft\n", name);
+            llama_set_causal_attn(lctx, true); // restore causal attn
+            return -1;
+        }
+
         i_batch++;
     }
 
@@ -331,6 +339,19 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         int32_t n_batch,
         bool logits_last,
         llama_pos * new_n_past) {
+    return mtmd_helper_eval_chunk_single_cb(ctx, lctx, chunk, n_past, seq_id, n_batch, logits_last, new_n_past, nullptr, nullptr);
+}
+
+int32_t mtmd_helper_eval_chunk_single_cb(mtmd_context * ctx,
+        struct llama_context * lctx,
+        const mtmd_input_chunk * chunk,
+        llama_pos n_past,
+        llama_seq_id seq_id,
+        int32_t n_batch,
+        bool logits_last,
+        llama_pos * new_n_past,
+        mtmd_helper_on_decoded on_decoded,
+        void * user_data) {
     GGML_ASSERT(n_batch > 0);
     int32_t ret;
     llama_batch text_batch = llama_batch_init(n_batch, 0, 1);
@@ -382,7 +403,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
         LOG_INF("%s slice encoded in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
 
         float * embd = mtmd_get_output_embd(ctx);
-        ret = decode_image_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, logits_last, new_n_past);
+        ret = decode_image_chunk(ctx, lctx, chunk, embd, n_past, seq_id, n_batch, logits_last, new_n_past, on_decoded, user_data);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             llama_batch_free(text_batch);

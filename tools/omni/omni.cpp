@@ -7487,6 +7487,8 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     ctx_omni->audio_failed.store(false);
     ctx_omni->session_stop_event.store(false);
     ctx_omni->force_listen_next.store(false);
+    ctx_omni->require_action_next.store(0);
+    ctx_omni->single_call_next.store(false);
     ctx_omni->o5_window_overrides = O5WindowOverrides{};
     ctx_omni->strategy_hd = false;
     ctx_omni->strategy_hd_max_slice_nums = 4;
@@ -13257,11 +13259,31 @@ static bool fc_symbol_is_ordinary(const omni_context * ctx_omni, int32_t id) {
 }
 
 static bool fc_next_token(omni_context * ctx_omni, common_params * params,
-                          llama_token & id, const char * what) {
+                          llama_token & id, const char * what, int require_action = 0) {
     if (!fc_sync_history(ctx_omni)) {
         return false;
     }
-    const omni::fc::StepOptions options = ctx_omni->fc_fsm->options();
+    omni::fc::StepOptions options = ctx_omni->fc_fsm->options();
+    if (require_action < 0 && options.model_has(omni::fc::Sym::NonSpokenEos)) {
+        options.model[0] = omni::fc::Sym::NonSpokenEos;   // one call was made: close the slot
+        options.model_count = 1;
+        options.framework_count = 0;
+    }
+    if (require_action > 0 && options.model_has(omni::fc::Sym::ToolCallStart)) {
+        // Only narrows what is sampled. The result is still a transition the FSM allows.
+        omni::fc::StepOptions narrowed = options;
+        narrowed.model_count = 0;
+        for (int i = 0; i < options.model_count; i++) {
+            const omni::fc::Sym s = options.model[i];
+            if (s == omni::fc::Sym::NoAction || s == omni::fc::Sym::NonSpokenEos ||
+                (require_action > 1 && s == omni::fc::Sym::ThinkStart)) {
+                continue;
+            }
+            narrowed.model[narrowed.model_count++] = s;
+        }
+        narrowed.framework_count = 0;
+        options = narrowed;
+    }
     if (ctx_omni->fc_constrained_decoding) {
         if (const auto forced = omni::fc::forced_token_id(ctx_omni->fc_token_ids, options)) {
             id = *forced;
@@ -13699,6 +13721,8 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
                                                       ctx_omni->fc_unit_speaking);
     int used = 0;
     std::string close_reason;
+    int require_action = ctx_omni->require_action_next.exchange(0);
+    const bool single_call = ctx_omni->single_call_next.exchange(false);
 
     while (true) {
         if (ctx_omni->break_event.load() || ctx_omni->session_stop_event.load()) {
@@ -13727,7 +13751,7 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         }
 
         llama_token id = -1;
-        if (!fc_next_token(ctx_omni, params, id, "ai_non_spoken_slot")) {
+        if (!fc_next_token(ctx_omni, params, id, "ai_non_spoken_slot", require_action)) {
             return false;
         }
         const omni::fc::Sym symbol = omni::fc::symbol_of(
@@ -13747,6 +13771,9 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
             fflush(stderr);
         }
         fc_handle_non_spoken_symbol(ctx_omni, symbol, id);
+        if (symbol == omni::fc::Sym::ToolCallStart || symbol == omni::fc::Sym::ToolCallEnd) {
+            require_action = single_call && symbol == omni::fc::Sym::ToolCallEnd ? -1 : 0;   // satisfied
+        }
 
         if (symbol == omni::fc::Sym::NoAction) {
             close_reason = "no_action";

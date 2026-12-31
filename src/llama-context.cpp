@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-experts.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -97,6 +98,9 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    if (!cparams.cb_eval && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        cparams.cb_eval = llama_experts_counter();
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -480,10 +484,17 @@ void llama_context::sched_reserve() {
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
+    // Scores take 1 MB per token with a vocabulary like this one: room for a whole batch of them would be 1 GB, and generating asks for a few
+    // tokens at a time. A larger graph still works, its buffer then grows. DFlash scores every token of its (few) guesses.
+    const bool     few_scored = cparams.causal_attn && !cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
+    const uint32_t n_reserve  = model.arch == LLM_ARCH_DFLASH ? std::min(n_tokens, std::max(n_seqs, 64u)) : n_tokens;
+    const uint32_t n_scored   = few_scored ? std::min(n_reserve, std::max(n_seqs, 64u)) : n_reserve;
+
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    ready_drop();
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
@@ -635,14 +646,14 @@ void llama_context::sched_reserve() {
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(),
+        auto * gf = graph_reserve(n_reserve, n_seqs, n_scored, mctx.get(),
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-                gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
+                gf = graph_reserve(n_reserve, n_seqs, n_scored, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -670,7 +681,7 @@ void llama_context::sched_reserve() {
         //
         // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
         //
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), model.hparams.no_alloc);
+        auto * gf = graph_reserve(n_reserve, n_seqs, n_scored, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
@@ -707,12 +718,38 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+// LLAMA_STEP_TIMES=1: where the time of small passes goes, per kind of pass, printed every 2 s
+namespace {
+struct step_times {
+    struct row { int64_t n = 0, reused = 0, build = 0, inputs = 0, record = 0, wait = 0, gap = 0; };
+    std::map<std::pair<const void *, uint32_t>, row> rows;
+    int64_t shown = 0;
+    int64_t done  = 0; // end of the last wait: from there to the next pass the card has nothing to do
+    bool on = std::getenv("LLAMA_STEP_TIMES") != nullptr;
+    void show() {
+        if (!on || ggml_time_us() - shown < 2000000) {
+            return;
+        }
+        shown = ggml_time_us();
+        for (const auto & [k, r] : rows) {
+            if (r.n) {
+                fprintf(stderr, "[step] ctx=%p tokens=%u embd=%u kind=%u n=%lld reused=%lld build=%.3f inputs=%.3f record=%.3f wait=%.3f gap=%.3f ms\n", k.first, k.second & 63, (k.second >> 6) & 1, k.second >> 8,
+                        (long long) r.n, (long long) r.reused, r.build / 1e3 / r.n, r.inputs / 1e3 / r.n, r.record / 1e3 / r.n, r.wait / 1e3 / r.n, r.gap / 1e3 / r.n);
+            }
+        }
+    }
+} g_step;
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
 
+    const int64_t t_wait = ggml_time_us();
     ggml_backend_sched_synchronize(sched.get());
+    g_step.rows[{ this, ready_key }].wait += ggml_time_us() - t_wait;
+    g_step.done = ggml_time_us();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -813,6 +850,7 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
+        ready_drop();
         gf_res_prev->reset();
 
         if (!mctx->apply()) {
@@ -830,7 +868,13 @@ bool llama_context::memory_update(bool optimize) {
         const uint32_t n_seqs = cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
+        // Scores take 1 MB per token with a vocabulary like this one: room for a whole batch of them would be 1 GB, and generating asks for a few
+        // tokens at a time. A larger graph still works, its buffer then grows. DFlash scores every token of its (few) guesses.
+        const bool     few_scored = cparams.causal_attn && !cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
+        const uint32_t n_reserve  = model.arch == LLM_ARCH_DFLASH ? std::min(n_tokens, std::max(n_seqs, 64u)) : n_tokens;
+        const uint32_t n_scored   = few_scored ? std::min(n_reserve, std::max(n_seqs, 64u)) : n_reserve;
+
+        auto * gf = graph_reserve(n_reserve, n_seqs, n_scored, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
@@ -1456,6 +1500,34 @@ struct fw_probe_guard {
 };
 } // namespace
 
+void llama_context::ready_use(uint32_t key) {
+    if (key == ready_key) {
+        return;
+    }
+    const int64_t max_nodes = gf_res_prev->get_max_nodes();
+    ready[ready_key] = { std::move(gf_res_prev), std::move(sched) };
+    ready_key = key;
+
+    auto it = ready.find(key);
+    if (it != ready.end()) {
+        gf_res_prev = std::move(it->second.res);
+        sched       = std::move(it->second.sched);
+        ready.erase(it);
+        return;
+    }
+    gf_res_prev.reset(new llm_graph_result(max_nodes));
+    sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+}
+
+void llama_context::ready_drop() {
+    if (ready_key == 0 && ready.empty()) {
+        return;
+    }
+    synchronize();
+    ready_use(0);
+    ready.clear();
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (moe_slots) {
         moe_slots->ensure_unparked();
@@ -1478,6 +1550,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    static const bool ready_on = [] {
+        const char * p = std::getenv("LLAMA_READY_GRAPHS");
+        return !(p && *p == '0');
+    }();
+    if (ready_on && !moe_slots && !cparams.pipeline_parallel) {
+        const bool few = ubatch.n_tokens <= 16 && ubatch.n_seqs_unq == 1;
+        ready_use(few ? ubatch.n_tokens | (ubatch.embd ? 64u : 0u) | ((uint32_t) gtype + 1) << 8 : 0);
+    }
+
+    auto & step = g_step.rows[{ this, ready_key }];
+    int64_t t_step = ggml_time_us();
+    step.gap += t_step - g_step.done;
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
 
@@ -1496,6 +1581,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
+        step.reused++;
     } else {
         res->reset();
 
@@ -1521,6 +1607,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    step.n++;
+    step.build += ggml_time_us() - t_step;
+    t_step = ggml_time_us();
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -1531,7 +1621,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    step.inputs += ggml_time_us() - t_step;
+    t_step = ggml_time_us();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    step.record += ggml_time_us() - t_step;
+    g_step.show();
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2558,6 +2652,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    ready_drop();
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that

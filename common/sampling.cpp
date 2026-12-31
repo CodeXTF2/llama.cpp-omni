@@ -1,3 +1,6 @@
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include "sampling.h"
 
 #include "common.h"
@@ -12,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -127,7 +131,84 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // How many of the best tokens the chain can look at: its top-k, if nothing before that needs or changes the others. 0 = all.
+    int n_candidates() const {
+        const auto & p = params;
+        if (p.mirostat != 0 || p.top_k <= 0 || p.has_logit_bias() || (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING)) {
+            return 0;
+        }
+        for (const auto type : p.samplers) {
+            switch (type) {
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    if (p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+                        return 0;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    if (p.dry_multiplier != 0.0f) {
+                        return 0;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    if (p.top_n_sigma > 0.0f) {
+                        return 0;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    return std::max(p.top_k, p.min_keep);
+                default:
+                    return 0;
+            }
+        }
+        return 0;
+    }
+
+    // Fill cur with the k largest logits, and perhaps a few more. The k-th largest of the blocks' maxima is a bound that at least k
+    // logits reach, so everything below it can be left out before anything is copied or sorted.
+    void set_best(const float * logits, int n_vocab, int k) {
+        constexpr int B = 256;
+        const int n_blocks = (n_vocab + B - 1) / B;
+        best.resize(n_blocks);
+        for (int b = 0; b < n_blocks; ++b) {
+            const float * x = logits + (size_t) b * B;
+            const int n = std::min(B, n_vocab - b * B);
+            float m = -INFINITY;
+            int i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+            __m128 a0 = _mm_set1_ps(-INFINITY), a1 = a0, a2 = a0, a3 = a0;
+            for (; i + 16 <= n; i += 16) {
+                a0 = _mm_max_ps(_mm_loadu_ps(x + i),      a0);
+                a1 = _mm_max_ps(_mm_loadu_ps(x + i +  4), a1);
+                a2 = _mm_max_ps(_mm_loadu_ps(x + i +  8), a2);
+                a3 = _mm_max_ps(_mm_loadu_ps(x + i + 12), a3);
+            }
+            float t[4];
+            _mm_storeu_ps(t, _mm_max_ps(_mm_max_ps(a0, a1), _mm_max_ps(a2, a3)));
+            m = std::max(std::max(t[0], t[1]), std::max(t[2], t[3]));
+#endif
+            for (; i < n; ++i) {
+                m = std::max(m, x[i]);
+            }
+            best[b] = m;
+        }
+        order = best;
+        std::nth_element(order.begin(), order.begin() + (k - 1), order.end(), std::greater<float>());
+        const float bound = order[k - 1];
+        cur.clear();
+        for (int b = 0; b < n_blocks; ++b) {
+            if (best[b] >= bound) {
+                for (int i = b * B, end = std::min(n_vocab, i + B); i < end; ++i) {
+                    if (logits[i] >= bound) {
+                        cur.push_back({ i, logits[i], 0.0f });
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<float> best, order;
+
+    void set_logits(struct llama_context * ctx, int idx, bool all = true) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -152,6 +233,14 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            const int k = all ? 0 : n_candidates();
+            if (k > 0 && k <= n_vocab / 256) {
+                set_best(logits, n_vocab, k);
+                if ((int) cur.size() >= k) {
+                    cur_p = { cur.data(), cur.size(), -1, false };
+                    return;
+                }
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -547,7 +636,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // a grammar that is applied first may need tokens far down the list
+    gsmpl->set_logits(ctx, idx, grammar_first && grammar_should_apply(gsmpl));
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

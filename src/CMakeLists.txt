@@ -35,6 +35,7 @@ add_library(llama
             llama-moe-experts.cpp
             llama-moe-experts.h
             llama-moe-slot.cpp
+            llama-experts.cpp
             llama-moe-slot.h
             llama-model-loader.cpp
             llama-model-saver.cpp

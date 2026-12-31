@@ -2560,6 +2560,17 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state);
 
+    // same, for one sequence, with the number of snapshot slots given apart: state is (S_v*S_v*H, 1, 1) and needs no padding
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_snap(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int                   n_snap);
+
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]

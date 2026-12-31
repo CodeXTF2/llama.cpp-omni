@@ -10647,7 +10647,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const bool kda = (neg0 == S_v);
 
     // state is 3D (S_v*S_v*H, K, n_seqs); K is the snapshot slot count.
-    const int64_t K = src_state->ne[1];
+    const int64_t K = ggml_get_op_params_i32(dst, 0) ? ggml_get_op_params_i32(dst, 0) : src_state->ne[1];
     GGML_ASSERT(K >= 1);
     // per-seq stride in floats (slot 0 of seq s lives at state + s * seq_stride)
     const int64_t state_seq_stride = src_state->nb[2] / sizeof(float);

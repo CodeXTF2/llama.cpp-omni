@@ -367,6 +367,19 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
+    // Finished graphs for passes of a few tokens, one per kind and size, each with its own scheduler. A guess-and-check step switches
+    // between several of them, and building one takes longer than some of them run. gf_res_prev and sched are the ones in use;
+    // the others wait here. Key 0: all larger passes.
+    struct ready_graph {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+    };
+    std::map<uint32_t, ready_graph> ready;
+    uint32_t ready_key = 0;
+
+    void ready_use(uint32_t key);
+    void ready_drop(); // forget all but the one for larger passes
+
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 

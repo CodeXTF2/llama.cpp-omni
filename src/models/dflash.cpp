@@ -160,8 +160,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // confidence head input: predicts per-position acceptance
     ggml_tensor * conf_inp = res->t_embd; // [n_embd, n_tok]
 
-    ggml_tensor * cat      = nullptr;
-    ggml_tensor * cat_conf = nullptr;
+    ggml_tensor * cat = nullptr;
 
     // TODO: the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
@@ -173,8 +172,6 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
         ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
 
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
-
         // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
         ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                 (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
@@ -185,30 +182,23 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         }
         conf = ggml_sigmoid(ctx0, conf);
 
-        cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
+        prev = ggml_argmax(ctx0, col);
 
-        if (i + 1 < block_drafts) {
-            prev = ggml_argmax(ctx0, col);
-        }
+        // only the pick and its confidence go back, not the logits: they are 1 MB per position
+        ggml_tensor * pick = ggml_cast(ctx0, ggml_reshape_2d(ctx0, prev, 1, n_blocks), GGML_TYPE_F32); // exact below 2^24
+        ggml_tensor * pair = ggml_concat(ctx0, conf, pick, 0); // [2, n_blocks]
+        cat = cat ? ggml_concat(ctx0, cat, pair, 1) : pair;
     }
 
     // cat is position-major; restore ubatch block-major order
-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, 2, n_blocks, block_drafts);
+    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [2, block_drafts, n_blocks]
+    out = ggml_reshape_2d(ctx0, out, 2, n_tok);
 
-    {
-        ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
-        conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
-        conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
-
-        // note: broadcast the [1, n_tok] confidences to n_embd-wide rows to be able to reuse `llama_get_embeddings_nextn`
-        conf = ggml_repeat(ctx0, conf, res->t_embd);
-        res->t_h_pre_norm = conf;
-        ggml_build_forward_expand(g.gf, conf);
-    }
-
-    res->t_logits = out;
+    // rows of n_embd values [confidence, token, 0, ...], to be able to reuse `llama_get_embeddings_pre_norm`
+    out = ggml_pad(ctx0, out, (int) res->t_embd->ne[0] - 2, 0, 0, 0);
+    res->t_h_pre_norm = out;
+    res->t_logits     = nullptr;
     ggml_build_forward_expand(g.gf, out);
 }
 

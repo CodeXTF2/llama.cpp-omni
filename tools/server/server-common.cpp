@@ -552,7 +552,8 @@ int32_t server_tokens::process_chunk(
             llama_pos pos,
             int32_t seq_id,
             size_t & n_tokens_out,
-            bool logits_last) const {
+            bool logits_last,
+            const std::function<bool(const llama_batch &)> & on_decoded) const {
     const auto & chunk = find_chunk(idx);
     const char * name = mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE
                         ? "image" : "audio";
@@ -560,13 +561,16 @@ int32_t server_tokens::process_chunk(
     int32_t n_batch = llama_n_batch(ctx);
     int64_t t0 = ggml_time_ms();
     llama_pos new_n_past; // unused for now
-    int32_t result = mtmd_helper_eval_chunk_single(mctx, ctx,
+    const mtmd_helper_on_decoded call = [](const llama_batch * batch, void * f) { return (*(const std::function<bool(const llama_batch &)> *) f)(*batch); };
+    int32_t result = mtmd_helper_eval_chunk_single_cb(mctx, ctx,
         chunk.get(),
         pos,
         seq_id,
         n_batch,
         logits_last,
-        &new_n_past);
+        &new_n_past,
+        on_decoded ? call : nullptr,
+        (void *) &on_decoded);
     SRV_INF("%s processed in %" PRId64 " ms\n", name, ggml_time_ms() - t0);
     if (result != 0) {
         LOG_ERR("mtmd_helper_eval failed with status %d", result);

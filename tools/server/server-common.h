@@ -7,6 +7,7 @@
 #include "mtmd.h"
 
 #define JSON_ASSERT GGML_ASSERT
+#include <functional>
 #include <nlohmann/json.hpp>
 
 #include <string>
@@ -228,7 +229,8 @@ public:
                 llama_pos pos,
                 int32_t seq_id,
                 size_t & n_tokens_out,
-                bool logits_last = true) const;
+                bool logits_last = true,
+                const std::function<bool(const llama_batch &)> & on_decoded = nullptr) const; // on_decoded: after each batch
 
     server_tokens clone() const;
 };

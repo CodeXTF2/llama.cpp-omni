@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "llama-model.h"
+#include "llama-experts.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1804,7 +1805,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                const bool split = llama_experts_begin(buft);
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (split) {
+                    llama_experts_place(buft, ctx);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));

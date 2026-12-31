@@ -546,6 +546,8 @@ ParsedInput parse_input_append(const json & msg) {
     out.force_listen = json_bool(in, "force_listen", false);
     if (in.contains("hints") && in.at("hints").is_object()) {
         out.force_listen = json_bool(in.at("hints"), "force_listen", out.force_listen);
+        out.require_action = json_int(in.at("hints"), "require_action", 0);
+        out.single_call = json_bool(in.at("hints"), "single_call", false);
     }
 
     // Turn-based fields: messages (required), streaming (required), generation

@@ -8,6 +8,8 @@ llama.cpp-omni is an omni-modal inference engine built on [llama.cpp](https://gi
 
 License: [MIT](LICENSE) · Upstream: [llama.cpp](https://github.com/ggml-org/llama.cpp)
 
+> **This is a fork** of [tc-mb/llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omni) for computer-control agents on one 24 GB Radeon card (Windows, Vulkan): a chat server with tools, live sessions that act in every beat, rarely used experts in RAM, and a draft model that works with pictures. What is different, how to build and start it: [docs/agent-server.md](docs/agent-server.md).
+
 ---
 
 ## News

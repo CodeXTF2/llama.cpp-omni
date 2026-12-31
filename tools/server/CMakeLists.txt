@@ -84,3 +84,10 @@ target_compile_features(${TARGET_VOXCPM2} PRIVATE cxx_std_17)
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR})
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor/cpp-httplib)
 target_include_directories(${TARGET_VOXCPM2} PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
+
+# llama-agent-server executable (turn-based chat API for the local agent harness)
+
+add_executable(llama-agent-server server-agent.cpp server-http.cpp server-http.h)
+target_link_libraries(llama-agent-server PRIVATE server-context mtmd llama-common llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+target_include_directories(llama-agent-server PRIVATE ../mtmd ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/vendor)
+target_compile_features(llama-agent-server PRIVATE cxx_std_17)

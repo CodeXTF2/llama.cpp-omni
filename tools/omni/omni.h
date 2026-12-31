@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <random>
 #include "ggml.h"
 #include "llama.h"
@@ -389,7 +390,18 @@ inline std::string omni_resolve_model_file(const std::string & dir, const std::s
     }
     return best.empty() ? canonical : dir + "/" + best;
 #else
-    return canonical;
+    std::string best;
+    std::error_code ec;
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (entry.path().extension() != ".gguf" || (name.find("projector") != std::string::npos) != want_projector) {
+            continue;
+        }
+        if (best.empty() || name < best) {
+            best = name;
+        }
+    }
+    return best.empty() ? canonical : dir + "/" + best;
 #endif
 }
 
@@ -682,6 +694,10 @@ struct omni_context {
     // first, then takes the same branch as the startup force_listen. Skipping
     // the decode would desync the 1:1 prefill/decode pairing of the LLM thread.
     std::atomic<bool> force_listen_next{false};
+    // This unit's non-spoken slot may not be declined: 1 = think or call a tool, 2 = call a tool.
+    std::atomic<int> require_action_next{0};
+    // This unit may hold one tool call only, so the model sees its result before the next one.
+    std::atomic<bool> single_call_next{false};
 
 
 

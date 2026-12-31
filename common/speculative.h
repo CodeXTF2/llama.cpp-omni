@@ -56,6 +56,9 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
 // true if any implementation requires target post-norm embeddings to be extracted
 bool common_speculative_need_embd(common_speculative * spec);
 
+// true: pass the target's image/audio batches to common_speculative_process(), and do not decode them with the draft context
+bool common_speculative_takes_media(common_speculative * spec);
+
 // true if any implementation requires target pre-norm embeddings to be extracted
 bool common_speculative_need_embd_pre_norm(common_speculative * spec);
 

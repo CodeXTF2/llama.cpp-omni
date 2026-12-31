@@ -165,6 +165,9 @@ struct common_speculative_impl {
 
     // true if this implementation requires the target context to extract pre-norm embeddings
     virtual bool need_embd_pre_norm() const { return false; }
+
+    // true: process() also takes the target's image/audio batches; the draft context then must not decode them itself
+    virtual bool takes_media() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -937,14 +940,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    bool takes_media() const override {
+        return true;
+    }
+
     bool process(const llama_batch & batch_in) override {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
 
-        if (batch_in.token == nullptr || batch_in.embd != nullptr) {
-            return true;
-        }
+        // image/audio batches: the features come from the target all the same, only the positions are laid out differently
+        const bool is_media = batch_in.token == nullptr;
 
         const int32_t n_tokens = batch_in.n_tokens;
 
@@ -967,6 +973,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        // M-RoPE: 4 rows of positions. A text batch has one row, an image/audio batch has all 4
+        const auto pos_of = [&](int32_t i, int32_t c) -> llama_pos {
+            return is_media && is_mrope ? batch_in.pos[c * n_tokens + i] : c < 3 ? batch_in.pos[i] : 0;
+        };
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -997,11 +1008,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (is_mrope) {
                     enc_pos.resize((size_t) 4 * n_chunk);
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        const llama_pos p = batch_in.pos[i_batch_beg[seq_id] + offset + i];
-                        enc_pos[0 * n_chunk + i] = p;
-                        enc_pos[1 * n_chunk + i] = p;
-                        enc_pos[2 * n_chunk + i] = p;
-                        enc_pos[3 * n_chunk + i] = 0;
+                        for (int32_t c = 0; c < 4; ++c) {
+                            enc_pos[c * n_chunk + i] = pos_of(i_batch_beg[seq_id] + offset + i, c);
+                        }
                     }
                 }
 
@@ -1030,12 +1039,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::memcpy(batch_inject.embd, inp_g, (size_t) n_chunk * n_embd_dec * sizeof(float));
 
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.pos[i_batch_beg[seq_id] + offset + i];
-                    batch_inject.pos[i] = p;
-                    if (is_mrope) {
-                        batch_inject.pos[1 * n_chunk + i] = p;
-                        batch_inject.pos[2 * n_chunk + i] = p;
-                        batch_inject.pos[3 * n_chunk + i] = 0;
+                    for (int32_t c = 0; c < (is_mrope ? 4 : 1); ++c) {
+                        batch_inject.pos[c * n_chunk + i] = pos_of(i_batch_beg[seq_id] + offset + i, c);
                     }
                     batch_inject.n_seq_id[i]  = 1;
                     batch_inject.seq_id[i][0] = seq_id;
@@ -1110,30 +1115,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (is_dspark) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_pre_norm(ctx_dft) : nullptr;
+                // each row: [confidence, token, ...], see build_dspark_markov_head
+                const float * rows = llama_get_embeddings_pre_norm(ctx_dft);
 
                 for (int32_t i = 0; i < n_block_tokens; ++i) {
-                    const int32_t idx = beg + i;
+                    const float * row = rows + (size_t) (beg + i) * n_embd_dec;
 
-                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                    if (row[0] < params.p_min) {
                         break;
                     }
-
-                    common_sampler_sample(smpl, ctx_dft, idx, true);
-
-                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                    }
-
-                    const llama_token id = cur_p->data[0].id;
-
-                    common_sampler_accept(smpl, id, true);
-
-                    result.push_back(id);
+                    result.push_back((llama_token) row[1]);
                 }
             } else {
                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
@@ -2323,6 +2314,10 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     return result;
+}
+
+bool common_speculative_takes_media(common_speculative * spec) {
+    return spec && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) { return impl->takes_media(); });
 }
 
 bool common_speculative_need_embd(common_speculative * spec) {

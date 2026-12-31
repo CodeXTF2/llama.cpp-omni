@@ -18,6 +18,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -194,6 +195,24 @@ int main(int argc, char ** argv) {
 #ifdef SIGTERM
     std::signal(SIGTERM, omni_signal_handler);
 #endif
+
+    // With --api-key or LLAMA_API_KEY everything except the health checks needs "Authorization: Bearer KEY", also the WebSocket.
+    // Without a key any web page the user opens could reach the port.
+    if (!params.api_keys.empty()) {
+        svr.set_pre_routing_handler([&params](const httplib::Request & req, httplib::Response & res) {
+            if (req.path == "/health" || req.path == "/v1/health" || req.path == "/live") {
+                return httplib::Server::HandlerResponse::Unhandled;
+            }
+            const std::string prefix = "Bearer ";
+            const std::string auth   = req.get_header_value("Authorization");
+            if (auth.compare(0, prefix.size(), prefix) == 0 &&
+                std::find(params.api_keys.begin(), params.api_keys.end(), auth.substr(prefix.size())) != params.api_keys.end()) {
+                return httplib::Server::HandlerResponse::Unhandled;
+            }
+            res_error(res, {{"code", 401}, {"message", "Invalid API Key"}, {"type", "authentication_error"}});
+            return httplib::Server::HandlerResponse::Handled;
+        });
+    }
 
     // GET /health
     svr.Get("/health", [&](const httplib::Request &, httplib::Response & res) {

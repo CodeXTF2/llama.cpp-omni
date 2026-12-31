@@ -619,6 +619,9 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_vie
 struct vk_device_struct {
     std::recursive_mutex mutex;
 
+    // buffers allocated while this is set get their memory later, from ggml_backend_vk_split_bind
+    bool split_alloc = false;
+
     vk::PhysicalDevice physical_device;
     vk::PhysicalDeviceProperties properties;
     std::string name;
@@ -867,6 +870,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_long_f32; // long rows (a vocabulary): 1024 threads per row instead of one subgroup
     vk_pipeline pipeline_count_equal_i32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
@@ -972,6 +976,9 @@ struct vk_buffer_struct {
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
 
+    // second backing of a split buffer: the parts that lie in RAM
+    vk::DeviceMemory host_memory = VK_NULL_HANDLE;
+
     vk_device device;
 
     ~vk_buffer_struct() {
@@ -980,6 +987,13 @@ struct vk_buffer_struct {
         }
         VK_LOG_DEBUG("~vk_buffer_struct(" << buffer << ", " << size << ")");
 
+        if (host_memory) {
+            // a split buffer: its memory may only go after the buffer
+            device->device.destroyBuffer(buffer);
+            device->device.freeMemory(device_memory);
+            device->device.freeMemory(host_memory);
+            return;
+        }
         device->device.freeMemory(device_memory);
         device->device.destroyBuffer(buffer);
     }
@@ -2023,7 +2037,7 @@ struct ggml_backend_vk_context {
     int32_t query_idx {};
 };
 
-static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
+static void * const vk_ptr_base = (void *)(uintptr_t) 0x10000;  // NOLINT, a multiple of VK_SPLIT_PAGE
 
 static uint64_t vk_tensor_offset(const ggml_tensor * tensor) {
     if (tensor->view_src) {
@@ -3057,6 +3071,87 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     }
 
     return buf;
+}
+
+static constexpr size_t VK_SPLIT_PAGE = 65536;
+
+// A buffer without memory. ggml_vk_split_bind decides which parts of it lie on the card and which in RAM.
+static vk_buffer ggml_vk_create_buffer_split(vk_device& device, size_t size) {
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+    vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    if (device->buffer_device_address) {
+        usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    }
+    buf->buffer = device->device.createBuffer({ vk::BufferCreateFlagBits::eSparseBinding, GGML_PAD(size, VK_SPLIT_PAGE), usage, vk::SharingMode::eExclusive, 0, nullptr });
+    buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal; // always written through a staging buffer
+    buf->ptr = nullptr;
+    buf->device = device;
+    buf->size = size;
+    if (device->buffer_device_address) {
+        buf->bda_addr = device->device.getBufferAddress(vk::BufferDeviceAddressInfo(buf->buffer));
+    }
+    return buf;
+}
+
+// from/bytes: the parts for RAM, ascending, whole pages
+static void ggml_vk_split_bind(vk_buffer& buf, const size_t * from, const size_t * bytes, size_t n) {
+    vk_device& device = buf->device;
+    const vk::MemoryRequirements req = device->device.getBufferMemoryRequirements(buf->buffer);
+    GGML_ASSERT(VK_SPLIT_PAGE % req.alignment == 0);
+
+    size_t cold = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (from[i] % VK_SPLIT_PAGE != 0 || bytes[i] % VK_SPLIT_PAGE != 0) {
+            throw vk::OutOfDeviceMemoryError("the parts for RAM are not whole pages (" + std::to_string(from[i]) + " + " + std::to_string(bytes[i]) + ")");
+        }
+        cold += bytes[i];
+    }
+    const vk::PhysicalDeviceMemoryProperties props = device->physical_device.getMemoryProperties();
+    auto allocate = [&](size_t size, bool host) {
+        using F = vk::MemoryPropertyFlagBits;
+        vk::MemoryAllocateFlagsInfo flags { device->buffer_device_address ? vk::MemoryAllocateFlagBits::eDeviceAddress : vk::MemoryAllocateFlags() };
+        const vk::MemoryPriorityAllocateInfoEXT priority { 1.0f };
+        if (device->memory_priority) {
+            flags.setPNext(&priority);
+        }
+        for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+            const auto f = props.memoryTypes[i].propertyFlags;
+            // RAM that the processor does not cache: the card need not ask the processor when it reads it
+            const bool fits = host ? (f & F::eHostVisible) && !(f & F::eDeviceLocal) && !(f & F::eHostCached) : bool(f & F::eDeviceLocal);
+            if (fits && (req.memoryTypeBits & (1u << i))) {
+                return device->device.allocateMemory({ size, i, &flags });
+            }
+        }
+        throw vk::OutOfDeviceMemoryError("No memory type for a split buffer");
+    };
+    buf->device_memory = allocate(std::max<size_t>(req.size - cold, VK_SPLIT_PAGE), false);
+    buf->host_memory   = allocate(std::max<size_t>(cold, VK_SPLIT_PAGE), true);
+
+    std::vector<vk::SparseMemoryBind> binds;
+    size_t at = 0, dev = 0, ram = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        const size_t next = i < n ? from[i] : (size_t) req.size;
+        if (next > at) {
+            binds.push_back({ at, next - at, buf->device_memory, dev });
+            dev += next - at;
+        }
+        if (i < n) {
+            binds.push_back({ next, bytes[i], buf->host_memory, ram });
+            ram += bytes[i];
+            at = next + bytes[i];
+        }
+    }
+    const vk::SparseBufferMemoryBindInfo info { buf->buffer, binds };
+    vk::BindSparseInfo bind {};
+    bind.setBufferBinds(info);
+    vk::Fence fence = device->device.createFence({});
+    {
+        std::lock_guard<std::mutex> guard(queue_mutex);
+        device->compute_queue.queue.bindSparse(bind, fence);
+    }
+    VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "split bind waitForFences");
+    device->device.destroyFence(fence);
+    device->memory_logger->log_allocation(buf, buf->size);
 }
 
 static void ggml_vk_destroy_buffer(vk_buffer& buf) {
@@ -4503,6 +4598,13 @@ static void ggml_vk_load_shaders(vk_device& device) {
 
     const uint32_t force_subgroup_size = use_subgroups ? subgroup_size : 0;
     const uint32_t force_subgroup_size16 = use_subgroups16 ? subgroup_size16 : 0;
+    // Experts (Q4_K, Q6_K): rows per group, and threads per wave (0: as above). Their rows are short (512 or 2048 values: 2 or 8 blocks),
+    // and a wave of 64 takes 4 blocks at once, so on RDNA narrower waves with more rows each are faster (measured on a 7900 XTX).
+    const bool ex_narrow = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != vk_device_architecture::AMD_GCN && use_subgroups16 &&
+                           device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+    const uint32_t ex_wave     = ex_narrow ? 32 : 0;
+    const uint32_t ex_rows     = ex_narrow ? 4 : rm_kq;
+    const uint32_t ex_rows_int = ex_narrow ? 4 : rm_kq_int;
     static constexpr uint32_t mul_mat_vec_num_bindings = 5;
     static constexpr uint32_t mul_mat_vec_id_num_bindings = 6;
 
@@ -4608,9 +4710,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q8_0], "mul_mat_vec_id_q8_0_f32",       arr_dmmv_id_q8_0_f32_f32_len[reduc],    arr_dmmv_id_q8_0_f32_f32_data[reduc],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_stdq, 1, 1}, {wg_size_subgroup, 1*rm_stdq}, 1, true, use_subgroups, force_subgroup_size);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q2_K], "mul_mat_vec_id_q2_k_f32",       arr_dmmv_id_q2_k_f32_f32_len[reduc16],    arr_dmmv_id_q2_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k_f32",       arr_dmmv_id_q3_k_f32_f32_len[reduc16],    arr_dmmv_id_q3_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_f32",       arr_dmmv_id_q4_k_f32_f32_len[reduc16],    arr_dmmv_id_q4_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_f32",       arr_dmmv_id_q4_k_f32_f32_len[reduc16],    arr_dmmv_id_q4_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {ex_rows, 1, 1}, {ex_wave ? (w == DMMV_WG_SIZE_SUBGROUP ? ex_wave : ex_wave * 4) : wg_size_subgroup16, ex_rows}, 1, true, use_subgroups16, ex_wave ? ex_wave : force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q5_K], "mul_mat_vec_id_q5_k_f32",       arr_dmmv_id_q5_k_f32_f32_len[reduc16],    arr_dmmv_id_q5_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
-        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_f32",       arr_dmmv_id_q6_k_f32_f32_len[reduc16],    arr_dmmv_id_q6_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_f32",       arr_dmmv_id_q6_k_f32_f32_len[reduc16],    arr_dmmv_id_q6_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {ex_rows, 1, 1}, {ex_wave ? (w == DMMV_WG_SIZE_SUBGROUP ? ex_wave : ex_wave * 4) : wg_size_subgroup16, ex_rows}, 1, true, use_subgroups16, ex_wave ? ex_wave : force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_M],   "mul_mat_vec_id_iq1_m_f32",   arr_dmmv_id_iq1_m_f32_f32_len[reduc16],   arr_dmmv_id_iq1_m_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ2_XXS], "mul_mat_vec_id_iq2_xxs_f32", arr_dmmv_id_iq2_xxs_f32_f32_len[reduc16], arr_dmmv_id_iq2_xxs_f32_f32_data[reduc16], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -4638,7 +4740,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
 
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q2_K], "mul_mat_vec_id_q2_k_q8_1_f32", arr_dmmv_id_q2_k_q8_1_f32_len[reduc], arr_dmmv_id_q2_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 2*rm_kq_int}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k_q8_1_f32", arr_dmmv_id_q3_k_q8_1_f32_len[reduc], arr_dmmv_id_q3_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 1*rm_kq_int}, 1, true, use_subgroups, subgroup_size_int);
-            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_q8_1_f32", arr_dmmv_id_q4_k_q8_1_f32_len[reduc], arr_dmmv_id_q4_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 1*rm_kq_int}, 1, true, use_subgroups, subgroup_size_int);
+            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_q8_1_f32", arr_dmmv_id_q4_k_q8_1_f32_len[reduc], arr_dmmv_id_q4_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {ex_rows_int, 1, 1}, {ex_wave ? (w == DMMV_WG_SIZE_SUBGROUP ? ex_wave : ex_wave * 4) : wg_size_subgroup_int, ex_rows_int}, 1, true, use_subgroups, ex_wave ? ex_wave : subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q5_K], "mul_mat_vec_id_q5_k_q8_1_f32", arr_dmmv_id_q5_k_q8_1_f32_len[reduc], arr_dmmv_id_q5_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 1*rm_kq_int}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_q8_1_f32", arr_dmmv_id_q6_k_q8_1_f32_len[reduc], arr_dmmv_id_q6_k_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_kq_int, 1, 1}, {wg_size_subgroup_int, 1*rm_kq_int}, 1, true, use_subgroups, subgroup_size_int);
 
@@ -5013,6 +5115,9 @@ static void ggml_vk_load_shaders(vk_device& device) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    if (device->properties.limits.maxComputeWorkGroupInvocations >= 1024 && device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 && device->properties.limits.maxComputeSharedMemorySize >= 8192) {
+        ggml_vk_create_pipeline(device, device->pipeline_argmax_long_f32, "argmax_long_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { 1024 }, 1);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     // Intel Arc B390 was observed segfaulting with this shader.
@@ -10312,7 +10417,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_ARGMAX:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
-            return ctx->device->pipeline_argmax_f32;
+            return src0->ne[0] >= 16384 && ctx->device->pipeline_argmax_long_f32 ? ctx->device->pipeline_argmax_long_f32 : ctx->device->pipeline_argmax_f32;
         }
         return nullptr;
     case GGML_OP_COUNT_EQUAL:
@@ -11277,7 +11382,7 @@ static void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& s
     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
 
     // state is 3D (S_v*S_v*H, K, n_seqs); K is the snapshot slot count.
-    const uint32_t K = (uint32_t)src_state->ne[1];
+    const uint32_t K = (uint32_t) (ggml_get_op_params_i32(dst, 0) ? ggml_get_op_params_i32(dst, 0) : src_state->ne[1]);
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
 
@@ -14495,7 +14600,7 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
 
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+        dev_buffer = ctx->device->split_alloc && size > 0 ? ggml_vk_create_buffer_split(ctx->device, size) : ggml_vk_create_buffer_device(ctx->device, size);
     } catch (const vk::SystemError& e) {
         return nullptr;
     }
@@ -14507,6 +14612,9 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
 
 static size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    if (ctx->device->split_alloc) {
+        return VK_SPLIT_PAGE;
+    }
     return ctx->device->properties.limits.minStorageBufferOffsetAlignment;
 }
 
@@ -17105,11 +17213,47 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// Buffers of this type allocated between begin(true) and begin(false) have no memory until split_bind.
+static bool ggml_backend_vk_split_begin(ggml_backend_buffer_type_t buft, bool on) {
+    if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
+        return false;
+    }
+    vk_device & device = ((ggml_backend_vk_buffer_type_context *) buft->context)->device;
+    if (!device->physical_device.getFeatures().sparseBinding ||
+        !(device->physical_device.getQueueFamilyProperties()[device->compute_queue.queue_family_index].queueFlags & vk::QueueFlagBits::eSparseBinding)) {
+        return false;
+    }
+    device->split_alloc = on;
+    return true;
+}
+
+static bool ggml_backend_vk_split_bind(ggml_backend_buffer_t buffer, const size_t * from, const size_t * bytes, size_t n) {
+    try {
+        ggml_vk_split_bind(((ggml_backend_vk_buffer_context *) buffer->context)->dev_buffer, from, bytes, n);
+    } catch (const vk::SystemError & e) {
+        GGML_LOG_ERROR("ggml_vulkan: split buffer: %s\n", e.what());
+        return false;
+    }
+    return true;
+}
+
+static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_vk_split_begin") == 0) {
+        return (void *) ggml_backend_vk_split_begin;
+    }
+    if (strcmp(name, "ggml_backend_vk_split_bind") == 0) {
+        return (void *) ggml_backend_vk_split_bind;
+    }
+    return NULL;
+
+    UNUSED(reg);
+}
+
 static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
     /* .get_name         = */ ggml_backend_vk_reg_get_name,
     /* .get_device_count = */ ggml_backend_vk_reg_get_device_count,
     /* .get_device       = */ ggml_backend_vk_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_vk_reg_get_proc_address,
 };
 
 ggml_backend_reg_t ggml_backend_vk_reg() {

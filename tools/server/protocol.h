@@ -144,6 +144,8 @@ struct ParsedInput {
     std::vector<std::string> video_frames_b64;     // base64 JPEG frames
     int max_slice_nums = -1;
     bool force_listen = false;            // full_duplex: force this step to LISTEN
+    int  require_action = 0;   // omni_context::require_action_next
+    bool single_call = false;  // omni_context::single_call_next
     std::string input_id;                 // opaque per-unit id, echoed in events
     int sample_rate = 16000;              // PCM sample rate hint
 
