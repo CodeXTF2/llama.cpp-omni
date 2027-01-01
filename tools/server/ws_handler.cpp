@@ -1645,6 +1645,7 @@ static void fc_translate_event(const std::string & session_id,
             json j;
             j["type"] = "response.unit.committed";
             j["unit_index"] = ev.unit_index;
+            j["kv_cache_length"] = ev.n_past;   // the metrics message of the unit comes after this one
             j["resume"] = std::move(resume);
             fc_enqueue(out, std::move(j));
             return;
@@ -2402,6 +2403,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             const auto t_generate_start = std::chrono::steady_clock::now();
             octx->require_action_next.store(parsed_input.require_action);
             octx->max_calls_next.store(parsed_input.max_calls);
+            octx->force_listen_next.store(parsed_input.force_listen);
+            {
+                std::lock_guard<std::mutex> lock(octx->fc_state_mtx);
+                octx->require_tool_next = parsed_input.require_tool;
+            }
             const bool unit_ok = stream_decode(octx, debug_dir, -1) &&
                                  omni_fc_protocol_error(octx).empty() &&
                                  stream_decode_non_spoken(octx, debug_dir, -1);

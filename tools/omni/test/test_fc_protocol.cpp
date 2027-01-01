@@ -580,6 +580,20 @@ void test_tool_parse() {
                 "schema cast json: " + call.arguments_json);
     }
     {
+        FcToolSchemas schemas = { {"f", {{"kind", FcParamType::String}, {"steps", FcParamType::Array}}} };
+        const FcToolCall call = fc_parse_tool_call(
+            "<function name=\"f\"><kind>order</kind><steps><param name=\"steps\">[1]</param></steps></function>", &schemas);
+        require(call.ok(), "parameter as a tag: " + call.error);
+        require(call.arguments_json == "{\"kind\":\"order\",\"steps\":[1]}", "parameter as a tag json: " + call.arguments_json);
+        require(fc_parse_tool_call("<function name=\"f\"><param name=\"kind\">a</param></param></function>", &schemas).arguments_json == "{\"kind\":\"a\"}", "one </param> too many");
+        {
+            FcToolSchemas lists; std::string error;
+            require(fc_parse_tool_schemas("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}}]", lists, error), error);
+            require(fc_parse_tool_call("<function name=\"f\"><param name=\"steps\"></param></function>", &lists).arguments_json == "{\"steps\":[]}", "empty list");
+        }
+        require(!fc_parse_tool_call("<function name=\"f\"><other>x</other></function>", &schemas).ok(), "unknown tag must fail");
+    }
+    {
         const FcToolCall call = fc_parse_tool_call("<function><param name=\"x\">1</param></function>");
         require(!call.ok(), "missing name must fail");
     }

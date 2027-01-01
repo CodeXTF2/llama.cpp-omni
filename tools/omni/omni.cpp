@@ -7488,6 +7488,10 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     ctx_omni->session_stop_event.store(false);
     ctx_omni->force_listen_next.store(false);
     ctx_omni->require_action_next.store(0);
+    {
+        std::lock_guard<std::mutex> lock(ctx_omni->fc_state_mtx);
+        ctx_omni->require_tool_next.clear();
+    }
     ctx_omni->max_calls_next.store(0);
     ctx_omni->o5_window_overrides = O5WindowOverrides{};
     ctx_omni->strategy_hd = false;
@@ -13258,13 +13262,19 @@ static bool fc_symbol_is_ordinary(const omni_context * ctx_omni, int32_t id) {
     return fc_is_ordinary_token(ctx_omni, id);
 }
 
+static const int FC_LISTEN = -2;   // require_action of fc_next_token: say nothing in this unit
 static bool fc_next_token(omni_context * ctx_omni, common_params * params,
                           llama_token & id, const char * what, int require_action = 0) {
     if (!fc_sync_history(ctx_omni)) {
         return false;
     }
     omni::fc::StepOptions options = ctx_omni->fc_fsm->options();
-    if (require_action < 0 && options.model_has(omni::fc::Sym::NonSpokenEos)) {
+    if (require_action == FC_LISTEN && options.model_has(omni::fc::Sym::Listen)) {
+        options.model[0] = omni::fc::Sym::Listen;         // the caller wants silence in this unit
+        options.model_count = 1;
+        options.framework_count = 0;
+    }
+    if (require_action == -1 && options.model_has(omni::fc::Sym::NonSpokenEos)) {
         options.model[0] = omni::fc::Sym::NonSpokenEos;   // one call was made: close the slot
         options.model_count = 1;
         options.framework_count = 0;
@@ -13368,6 +13378,7 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         ctx_omni->tts_thread_info ? ctx_omni->tts_thread_info->audio_generation.load() : 0;
     const int max_new = std::max(2, ctx_omni->max_new_speak_tokens_per_chunk);
     const bool want_audio = ctx_omni->use_tts && ctx_omni->fc_generate_audio;
+    const bool silent = ctx_omni->force_listen_next.exchange(false);
 
     std::vector<llama_token> tts_ids;
     std::vector<float>       tts_hidden;
@@ -13389,7 +13400,7 @@ static bool duplex_decode_spoken_fc_o5(omni_context * ctx_omni, common_params * 
         if (!ctx_omni->fc_protocol_error.empty()) return false;
 
         llama_token id = -1;
-        if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot")) {
+        if (!fc_next_token(ctx_omni, params, id, "ai_spoken_slot", silent && j == 0 ? FC_LISTEN : 0)) {
             return false;
         }
         sampled.push_back(id);
@@ -13724,6 +13735,17 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
     int require_action = ctx_omni->require_action_next.exchange(0);
     const int max_calls = ctx_omni->max_calls_next.exchange(0);   // 0: no limit
     int calls = 0;
+    std::vector<llama_token> fixed;                               // start of the call, when the caller has named the tool
+    size_t n_fixed = 0;
+    bool   in_fixed = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx_omni->fc_state_mtx);
+        if (!ctx_omni->require_tool_next.empty()) {
+            fixed = common_tokenize(ctx_omni->ctx_llama, "<function name=\"" + ctx_omni->require_tool_next, false, false);
+            ctx_omni->require_tool_next.clear();
+            require_action = 2;
+        }
+    }
 
     while (true) {
         if (ctx_omni->break_event.load() || ctx_omni->session_stop_event.load()) {
@@ -13752,7 +13774,10 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         }
 
         llama_token id = -1;
-        if (!fc_next_token(ctx_omni, params, id, "ai_non_spoken_slot", require_action)) {
+        if (in_fixed && n_fixed < fixed.size()) {
+            id = fixed[n_fixed++];
+            ctx_omni->duplex_generated_tokens.push_back(id);
+        } else if (!fc_next_token(ctx_omni, params, id, "ai_non_spoken_slot", require_action)) {
             return false;
         }
         const omni::fc::Sym symbol = omni::fc::symbol_of(
@@ -13774,6 +13799,7 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
         fc_handle_non_spoken_symbol(ctx_omni, symbol, id);
         if (symbol == omni::fc::Sym::ToolCallStart || symbol == omni::fc::Sym::ToolCallEnd) {
             calls += symbol == omni::fc::Sym::ToolCallEnd;
+            in_fixed = symbol == omni::fc::Sym::ToolCallStart;
             require_action = max_calls > 0 && calls >= max_calls ? -1 : 0;   // satisfied
         }
 
@@ -13814,6 +13840,7 @@ static bool duplex_decode_non_spoken_o5(omni_context * ctx_omni, common_params *
     omni::fc::FcOutputEvent ev;
     ev.type = omni::fc::FcOutputEventType::UnitCommitted;
     ev.unit_index = ctx_omni->fc_unit_index;
+    ev.n_past = ctx_omni->n_past;
     fc_emit(ctx_omni, std::move(ev));
     {
         const int n_past_after_decode = ctx_omni->n_past;

@@ -547,6 +547,11 @@ ParsedInput parse_input_append(const json & msg) {
     if (in.contains("hints") && in.at("hints").is_object()) {
         out.force_listen = json_bool(in.at("hints"), "force_listen", out.force_listen);
         out.require_action = json_int(in.at("hints"), "require_action", 0);
+        out.require_tool = json_str(in.at("hints"), "require_tool", "");
+        if (out.require_tool.size() > 64 || out.require_tool.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != std::string::npos) {
+            out.require_tool.clear();
+        }
         out.max_calls = json_int(in.at("hints"), "max_calls", json_bool(in.at("hints"), "single_call", false) ? 1 : 0);
     }
 

@@ -31,7 +31,8 @@ Both get 131,072 tokens of context, or `--context N`. Only one of the two fits o
 ## What is different from the original
 - **`llama-agent-server`** (`tools/server/server-agent.cpp`): the chat API of llama.cpp's server library as a program of its own.
 - **Live session:** `hints.require_action` in `input.append` (1: the beat must think or act, 2: it must act) and `hints.max_calls`
-  (the beat ends after so many calls at the latest; `hints.single_call` is the same as 1). `max_slice_nums` in the input (1 to 9) cuts a frame into so many tiles
+  (the beat ends after so many calls at the latest; `hints.single_call` is the same as 1). `hints.force_listen` keeps the model
+  silent in that beat; it still hears and acts. `hints.require_tool` names the tool the beat has to call at once; the arguments stay up to the model. `max_slice_nums` in the input (1 to 9) cuts a frame into so many tiles
   at most, for more detail; the original allows that only with `OMNI_SLICE_CAP`, which `agent-serve.py` sets. API keys for `llama-omni-server`, and its `/health` tells the context size (`n_ctx`).
 - **Rarely used experts in RAM** (`src/llama-experts.*`, Vulkan): the model does not fit on the card with everything else, and Windows then keeps
   moving memory. The least used experts stay in RAM and the card reads them itself over PCIe; no layer goes to the processor.

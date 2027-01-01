@@ -145,6 +145,7 @@ struct ParsedInput {
     int max_slice_nums = -1;
     bool force_listen = false;            // full_duplex: force this step to LISTEN
     int  require_action = 0;   // omni_context::require_action_next
+    std::string require_tool;  // omni_context::require_tool_next
     int max_calls = 0;  // omni_context::max_calls_next
     std::string input_id;                 // opaque per-unit id, echoed in events
     int sample_rate = 16000;              // PCM sample rate hint

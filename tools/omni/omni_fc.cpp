@@ -571,6 +571,7 @@ bool cast_by_schema(const std::string & text, bool is_none, const ojson & schema
     if (is_none) {
         if (has("null"))   { json = "null"; return true; }
         if (has("string")) { json = "\"\""; return true; }
+        if (has("array"))  { json = "[]"; return true; }
         error = "empty element but type allows neither null nor string";
         return false;
     }
@@ -1189,13 +1190,28 @@ FcToolCall fc_parse_tool_call(const std::string & wire, const FcToolSchemas * sc
             return call;
         }
         const std::string param_tag = text.substr(i + 1, param_end - i - 1);
-        if (xml_tag_name(param_tag) != "param") {
+        // The model sometimes writes <kind>order</kind> for <param name="kind">order</param>. With a known parameter that can only mean one thing.
+        const bool closing = !param_tag.empty() && param_tag[0] == '/';
+        const std::string tag = closing ? param_tag.substr(1) : xml_tag_name(param_tag);
+        const bool bare = schema != nullptr && tag != "param" && (closing || param_tag == tag) && schema->params.count(tag) > 0;
+        if (closing && tag == "param") {
+            i = param_end + 1;   // one </param> too many, which it writes now and then after the last one
+            continue;
+        }
+        const size_t bare_end = bare && !closing ? text.find("</" + tag + ">", param_end + 1) : std::string::npos;
+        if (bare && (closing || text.compare(param_end + 1, 6, "<param") == 0)) {
+            i = param_end + 1;   // only wrapped around the real <param>
+            continue;
+        }
+        if (tag != "param" && bare_end == std::string::npos) {
             call.error = "only <param> is allowed inside <function>, got <" + xml_tag_name(param_tag) + ">";
             return call;
         }
         std::map<std::string, std::string> param_attrs;
         std::string param_attr_error;
-        if (!parse_attributes(param_tag, param_attrs, &param_attr_error)) {
+        if (bare) {
+            param_attrs["name"] = tag;
+        } else if (!parse_attributes(param_tag, param_attrs, &param_attr_error)) {
             call.error = "invalid <param> attributes: " + param_attr_error;
             return call;
         }
@@ -1215,7 +1231,10 @@ FcToolCall fc_parse_tool_call(const std::string & wire, const FcToolSchemas * sc
             const size_t body_start = param_end + 1;
             size_t close_len = 0;
             std::string close_error;
-            const size_t pclose = find_param_close(text, body_start, close_len, &close_error);
+            const size_t pclose = bare ? bare_end : find_param_close(text, body_start, close_len, &close_error);
+            if (bare) {
+                close_len = tag.size() + 3;
+            }
             if (pclose == std::string::npos) {
                 call.error = close_error.empty() ? "missing </param> for '" + param.name + "'"
                                                  : "invalid <param> body: " + close_error;

@@ -698,6 +698,8 @@ struct omni_context {
     std::atomic<int> require_action_next{0};
     // This unit may hold at most this many tool calls (0: no limit). With 1 the model sees every result before the next call.
     std::atomic<int> max_calls_next{0};
+    // This unit must call this tool at once ("": any). The arguments stay up to the model. Guarded by fc_state_mtx.
+    std::string require_tool_next;
 
 
 

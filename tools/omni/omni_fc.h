@@ -80,6 +80,7 @@ enum class FcOutputEventType {
 struct FcOutputEvent {
     FcOutputEventType type = FcOutputEventType::Warning;
     int unit_index = -1;
+    int n_past = 0;             // UnitCommitted: tokens in the context after this unit
     std::string input_id;
     std::string tool_call_id;
     std::string reason;
